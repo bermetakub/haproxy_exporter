@@ -15,6 +15,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"encoding/csv"
 	"errors"
@@ -42,19 +43,12 @@ import (
 	"github.com/prometheus/exporter-toolkit/web"
 	webflag "github.com/prometheus/exporter-toolkit/web/kingpinflag"
 	"gopkg.in/alecthomas/kingpin.v2"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	namespace = "haproxy" // For Prometheus metrics.
 
-	// HAProxy 1.4
-	// # pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,
-	// HAProxy 1.5
-	// pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,comp_in,comp_out,comp_byp,comp_rsp,lastsess,
-	// HAProxy 1.5.19
-	// pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,comp_in,comp_out,comp_byp,comp_rsp,lastsess,last_chk,last_agt,qtime,ctime,rtime,ttime,
-	// HAProxy 1.7
-	// pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,comp_in,comp_out,comp_byp,comp_rsp,lastsess,last_chk,last_agt,qtime,ctime,rtime,ttime,agent_status,agent_code,agent_duration,check_desc,agent_desc,check_rise,check_fall,check_health,agent_rise,agent_fall,agent_health,addr,cookie,mode,algo,conn_rate,conn_rate_max,conn_tot,intercepted,dcon,dses
 	minimumCsvFieldCount = 33
 
 	pxnameField        = 0
@@ -73,9 +67,9 @@ const (
 )
 
 var (
-	frontendLabelNames = []string{"frontend"}
-	backendLabelNames  = []string{"backend"}
-	serverLabelNames   = []string{"backend", "server"}
+	frontendLabelNames = []string{"frontend", "haproxy_instance"}
+	backendLabelNames  = []string{"backend", "haproxy_instance"}
+	serverLabelNames   = []string{"backend", "server", "haproxy_instance"}
 )
 
 type metricInfo struct {
@@ -237,8 +231,31 @@ var (
 	haproxyIdlePct = prometheus.NewDesc(prometheus.BuildFQName(namespace, "process_idle_time", "percent"), "Time spent waiting for events instead of processing them.", nil, nil)
 )
 
-// Exporter collects HAProxy stats from the given URI and exports them using
-// the prometheus metrics package.
+type Target struct {
+	Name string `yaml:"name"`
+	URI  string `yaml:"uri"`
+}
+
+type Config struct {
+	Targets []Target `yaml:"targets"`
+}
+
+type MultiExporter struct {
+	logger  log.Logger
+	targets []Target
+
+	upDesc             *prometheus.Desc
+	scrapeDurationDesc *prometheus.Desc
+	idlePercentDesc    *prometheus.Desc
+	currentConnsDesc   *prometheus.Desc
+}
+
+type StatCollector struct {
+	logger               log.Logger
+	serverMetrics        map[int]metricInfo
+	excludedServerStates map[string]struct{}
+}
+
 type Exporter struct {
 	URI       string
 	mutex     sync.RWMutex
@@ -250,6 +267,288 @@ type Exporter struct {
 	serverMetrics                  map[int]metricInfo
 	excludedServerStates           map[string]struct{}
 	logger                         log.Logger
+}
+
+func loadTargets(path string) ([]Target, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("error reading targets file: %w", err)
+	}
+
+	var config Config
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		return nil, fmt.Errorf("error parsing targets YAML: %w", err)
+	}
+
+	if len(config.Targets) == 0 {
+		return nil, fmt.Errorf("no targets defined in config file")
+	}
+
+	return config.Targets, nil
+}
+
+func NewMultiExporter(logger log.Logger, targets []Target) *MultiExporter {
+	return &MultiExporter{
+		logger:  logger,
+		targets: targets,
+		upDesc: prometheus.NewDesc(
+			"haproxy_up",
+			"Was the last scrape of HAProxy successful.",
+			[]string{"haproxy_instance"},
+			nil,
+		),
+		scrapeDurationDesc: prometheus.NewDesc(
+			"haproxy_scrape_duration_seconds",
+			"Time spent scraping HAProxy.",
+			[]string{"haproxy_instance"},
+			nil,
+		),
+		idlePercentDesc: prometheus.NewDesc(
+			"haproxy_process_idle_percent",
+			"HAProxy idle percentage from show info.",
+			[]string{"haproxy_instance"},
+			nil,
+		),
+		currentConnsDesc: prometheus.NewDesc(
+			"haproxy_current_connections",
+			"Current connections from show info.",
+			[]string{"haproxy_instance"},
+			nil,
+		),
+	}
+}
+
+func (e *MultiExporter) Describe(ch chan<- *prometheus.Desc) {
+	ch <- e.upDesc
+	ch <- e.scrapeDurationDesc
+	ch <- e.idlePercentDesc
+	ch <- e.currentConnsDesc
+
+	for _, m := range frontendMetrics {
+		ch <- m.Desc
+	}
+	for _, m := range backendMetrics {
+		ch <- m.Desc
+	}
+	for _, m := range serverMetrics {
+		ch <- m.Desc
+	}
+}
+
+func fetchUnixCommand(uri string, cmd string) ([]byte, error) {
+	if !strings.HasPrefix(uri, "unix:") {
+		return nil, fmt.Errorf("only unix: URIs are supported in multi-target mode: %s", uri)
+	}
+
+	socketPath := strings.TrimPrefix(uri, "unix:")
+	if _, err := os.Stat(socketPath); err != nil {
+		return nil, fmt.Errorf("socket does not exist: %s", socketPath)
+	}
+
+	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte(cmd)); err != nil {
+		return nil, err
+	}
+
+	return io.ReadAll(conn)
+}
+
+func parseShowInfo(data []byte) map[string]string {
+	result := make(map[string]string)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		value := strings.TrimSpace(parts[1])
+		result[key] = value
+	}
+	return result
+}
+
+func parseFloatField(m map[string]string, key string) (float64, bool) {
+	v, ok := m[key]
+	if !ok || v == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func NewStatCollector(logger log.Logger) *StatCollector {
+	excludedServerStatesMap := map[string]struct{}{}
+	for _, f := range strings.Split(excludedServerStates, ",") {
+		excludedServerStatesMap[f] = struct{}{}
+	}
+
+	return &StatCollector{
+		logger:               logger,
+		serverMetrics:        serverMetrics,
+		excludedServerStates: excludedServerStatesMap,
+	}
+}
+
+func (sc *StatCollector) parseAndExportStats(data []byte, ch chan<- prometheus.Metric, instanceName string) {
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.Comment = '#'
+	reader.FieldsPerRecord = -1
+	reader.TrimLeadingSpace = true
+
+	lineNum := 0
+	for {
+		row, err := reader.Read()
+		lineNum++
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			level.Warn(sc.logger).Log("msg", "Can't read CSV line", "err", err, "instance", instanceName, "line", lineNum)
+			continue
+		}
+		if len(row) < minimumCsvFieldCount {
+			level.Debug(sc.logger).Log("msg", "Skipping short line", "fields", len(row), "min", minimumCsvFieldCount,
+				"instance", instanceName, "line", lineNum)
+			continue
+		}
+		sc.parseRow(row, ch, instanceName)
+	}
+}
+
+func (sc *StatCollector) parseRow(csvRow []string, ch chan<- prometheus.Metric, instanceName string) {
+	if len(csvRow) <= pxnameField || len(csvRow) <= svnameField ||
+		len(csvRow) <= statusField || len(csvRow) <= typeField {
+		return
+	}
+
+	pxname := csvRow[pxnameField]
+	svname := csvRow[svnameField]
+	status := csvRow[statusField]
+	typ := csvRow[typeField]
+
+	const (
+		frontend = "0"
+		backend  = "1"
+		server   = "2"
+	)
+
+	switch typ {
+	case frontend:
+		labels := []string{pxname, instanceName}
+		sc.exportCsvFields(frontendMetrics, csvRow, ch, labels...)
+	case backend:
+		labels := []string{pxname, instanceName}
+		sc.exportCsvFields(backendMetrics, csvRow, ch, labels...)
+	case server:
+		if _, ok := sc.excludedServerStates[status]; !ok {
+			labels := []string{pxname, svname, instanceName}
+			sc.exportCsvFields(sc.serverMetrics, csvRow, ch, labels...)
+		}
+	}
+}
+
+func (sc *StatCollector) exportCsvFields(metrics map[int]metricInfo, csvRow []string,
+	ch chan<- prometheus.Metric, labels ...string) {
+
+	for fieldIdx, metric := range metrics {
+		if fieldIdx >= len(csvRow) {
+			continue
+		}
+		valueStr := csvRow[fieldIdx]
+		if valueStr == "" {
+			continue
+		}
+
+		var err error
+		var value float64
+
+		switch fieldIdx {
+		case statusField:
+			value = float64(parseStatusField(valueStr))
+		case checkDurationField, qtimeMsField, ctimeMsField, rtimeMsField, ttimeMsField:
+			value, err = strconv.ParseFloat(valueStr, 64)
+			if err == nil {
+				value /= 1000
+			}
+		default:
+			var valueInt int64
+			valueInt, err = strconv.ParseInt(valueStr, 10, 64)
+			value = float64(valueInt)
+		}
+
+		if err != nil {
+			level.Debug(sc.logger).Log("msg", "Can't parse CSV field value",
+				"value", valueStr, "err", err, "field", fieldIdx)
+			continue
+		}
+
+		ch <- prometheus.MustNewConstMetric(metric.Desc, metric.Type, value, labels...)
+	}
+}
+
+func (e *MultiExporter) Collect(ch chan<- prometheus.Metric) {
+	var wg sync.WaitGroup
+	statCollector := NewStatCollector(e.logger)
+
+	for _, target := range e.targets {
+		target := target
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			start := time.Now()
+			up := 0.0
+
+			infoRaw, err := fetchUnixCommand(target.URI, "show info\n")
+			if err != nil {
+				level.Error(e.logger).Log("msg", "Failed to scrape show info",
+					"target", target.Name, "uri", target.URI, "err", err)
+				ch <- prometheus.MustNewConstMetric(e.upDesc, prometheus.GaugeValue, up, target.Name)
+				ch <- prometheus.MustNewConstMetric(e.scrapeDurationDesc,
+					prometheus.GaugeValue, time.Since(start).Seconds(), target.Name)
+				return
+			}
+
+			info := parseShowInfo(infoRaw)
+			up = 1
+
+			ch <- prometheus.MustNewConstMetric(e.upDesc, prometheus.GaugeValue, up, target.Name)
+			ch <- prometheus.MustNewConstMetric(e.scrapeDurationDesc,
+				prometheus.GaugeValue, time.Since(start).Seconds(), target.Name)
+
+			if v, ok := parseFloatField(info, "Idle_pct"); ok {
+				ch <- prometheus.MustNewConstMetric(e.idlePercentDesc, prometheus.GaugeValue, v, target.Name)
+			}
+			if v, ok := parseFloatField(info, "CurrConns"); ok {
+				ch <- prometheus.MustNewConstMetric(e.currentConnsDesc, prometheus.GaugeValue, v, target.Name)
+			}
+
+			statRaw, err := fetchUnixCommand(target.URI, "show stat\n")
+			if err != nil {
+				level.Error(e.logger).Log("msg", "Failed to scrape show stat",
+					"target", target.Name, "uri", target.URI, "err", err)
+				return
+			}
+
+			statCollector.parseAndExportStats(statRaw, ch, target.Name)
+		}()
+	}
+
+	wg.Wait()
 }
 
 // NewExporter returns an initialized Exporter.
@@ -304,38 +603,6 @@ func NewExporter(uri string, sslVerify, proxyFromEnv bool, selectedServerMetrics
 	}, nil
 }
 
-// Describe describes all the metrics ever exported by the HAProxy exporter. It
-// implements prometheus.Collector.
-func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
-	for _, m := range frontendMetrics {
-		ch <- m.Desc
-	}
-	for _, m := range backendMetrics {
-		ch <- m.Desc
-	}
-	for _, m := range e.serverMetrics {
-		ch <- m.Desc
-	}
-	ch <- haproxyInfo
-	ch <- haproxyUp
-	ch <- haproxyIdlePct
-	ch <- e.totalScrapes.Desc()
-	ch <- e.csvParseFailures.Desc()
-}
-
-// Collect fetches the stats from configured HAProxy location and delivers them
-// as Prometheus metrics. It implements prometheus.Collector.
-func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
-	e.mutex.Lock() // To protect metrics from concurrent collects.
-	defer e.mutex.Unlock()
-
-	up := e.scrape(ch)
-
-	ch <- prometheus.MustNewConstMetric(haproxyUp, prometheus.GaugeValue, up)
-	ch <- e.totalScrapes
-	ch <- e.csvParseFailures
-}
-
 func fetchHTTP(uri string, sslVerify, proxyFromEnv bool, timeout time.Duration) func() (io.ReadCloser, error) {
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: !sslVerify}}
 	if proxyFromEnv {
@@ -382,9 +649,36 @@ func fetchUnix(scheme, address, cmd string, timeout time.Duration) func() (io.Re
 	}
 }
 
+func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
+	for _, m := range frontendMetrics {
+		ch <- m.Desc
+	}
+	for _, m := range backendMetrics {
+		ch <- m.Desc
+	}
+	for _, m := range e.serverMetrics {
+		ch <- m.Desc
+	}
+	ch <- haproxyInfo
+	ch <- haproxyUp
+	ch <- haproxyIdlePct
+	ch <- e.totalScrapes.Desc()
+	ch <- e.csvParseFailures.Desc()
+}
+
+func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+
+	up := e.scrape(ch)
+
+	ch <- prometheus.MustNewConstMetric(haproxyUp, prometheus.GaugeValue, up)
+	ch <- e.totalScrapes
+	ch <- e.csvParseFailures
+}
+
 func (e *Exporter) scrape(ch chan<- prometheus.Metric) (up float64) {
 	e.totalScrapes.Inc()
-	var err error
 
 	if e.fetchInfo != nil {
 		infoReader, err := e.fetchInfo()
@@ -444,7 +738,6 @@ type versionInfo struct {
 
 func (e *Exporter) parseInfo(i io.Reader) (versionInfo, error) {
 	var version, releaseDate string
-	// idlePct value of -1 is used to indicate it's unset
 	var idlePct float64 = -1
 	s := bufio.NewScanner(i)
 	for s.Scan() {
@@ -460,9 +753,9 @@ func (e *Exporter) parseInfo(i io.Reader) (versionInfo, error) {
 		case "Version":
 			version = field[1]
 		case "Idle_pct":
-			i, err := strconv.ParseFloat(field[1], 64)
-			if err == nil && i >= 0 && i <= 100 {
-				idlePct = i
+			v, err := strconv.ParseFloat(field[1], 64)
+			if err == nil && v >= 0 && v <= 100 {
+				idlePct = v
 			}
 		}
 	}
@@ -490,7 +783,6 @@ func (e *Exporter) parseRow(csvRow []string, ch chan<- prometheus.Metric) {
 	case backend:
 		e.exportCsvFields(backendMetrics, csvRow, ch, pxname)
 	case server:
-
 		if _, ok := e.excludedServerStates[status]; !ok {
 			e.exportCsvFields(e.serverMetrics, csvRow, ch, pxname, svname)
 		}
@@ -511,7 +803,6 @@ func parseStatusField(value string) int64 {
 func (e *Exporter) exportCsvFields(metrics map[int]metricInfo, csvRow []string, ch chan<- prometheus.Metric, labels ...string) {
 	for fieldIdx, metric := range metrics {
 		if fieldIdx > len(csvRow)-1 {
-			// We can't break here because we are not looping over the fields in sorted order.
 			continue
 		}
 		valueStr := csvRow[fieldIdx]
@@ -519,7 +810,7 @@ func (e *Exporter) exportCsvFields(metrics map[int]metricInfo, csvRow []string, 
 			continue
 		}
 
-		var err error = nil
+		var err error
 		var value float64
 		var valueInt int64
 
@@ -543,8 +834,6 @@ func (e *Exporter) exportCsvFields(metrics map[int]metricInfo, csvRow []string, 
 	}
 }
 
-// filterServerMetrics returns the set of server metrics specified by the comma
-// separated filter.
 func filterServerMetrics(filter string) (map[int]metricInfo, error) {
 	metrics := map[int]metricInfo{}
 	if len(filter) == 0 {
@@ -578,9 +867,10 @@ func main() {
 		webConfig                  = webflag.AddFlags(kingpin.CommandLine, ":9101")
 		metricsPath                = kingpin.Flag("web.telemetry-path", "Path under which to expose metrics.").Default("/metrics").String()
 		haProxyScrapeURI           = kingpin.Flag("haproxy.scrape-uri", "URI on which to scrape HAProxy.").Default("http://localhost/;csv").String()
+		targetsFile                = kingpin.Flag("haproxy.targets", "Path to YAML file with multiple HAProxy scrape targets.").String()
 		haProxySSLVerify           = kingpin.Flag("haproxy.ssl-verify", "Flag that enables SSL certificate verification for the scrape URI").Default("true").Bool()
 		haProxyServerMetricFields  = kingpin.Flag("haproxy.server-metric-fields", "Comma-separated list of exported server metrics. See http://cbonte.github.io/haproxy-dconv/configuration-1.5.html#9.1").Default(serverMetrics.String()).String()
-		haProxyServerExcludeStates = kingpin.Flag("haproxy.server-exclude-states", "Comma-separated list of exported server states to exclude. See https://cbonte.github.io/haproxy-dconv/1.8/management.html#9.1, field 17 statuus").Default(excludedServerStates).String()
+		haProxyServerExcludeStates = kingpin.Flag("haproxy.server-exclude-states", "Comma-separated list of exported server states to exclude. See https://cbonte.github.io/haproxy-dconv/1.8/management.html#9.1, field 17 status").Default(excludedServerStates).String()
 		haProxyTimeout             = kingpin.Flag("haproxy.timeout", "Timeout for trying to get stats from HAProxy.").Default("5s").Duration()
 		haProxyPidFile             = kingpin.Flag("haproxy.pid-file", pidFileHelpText).Default("").String()
 		httpProxyFromEnv           = kingpin.Flag("http.proxy-from-env", "Flag that enables using HTTP proxy settings from environment variables ($http_proxy, $https_proxy, $no_proxy)").Default("false").Bool()
@@ -591,23 +881,52 @@ func main() {
 	kingpin.Version(version.Print("haproxy_exporter"))
 	kingpin.HelpFlag.Short('h')
 	kingpin.Parse()
-	logger := promlog.New(promlogConfig)
 
-	selectedServerMetrics, err := filterServerMetrics(*haProxyServerMetricFields)
-	if err != nil {
-		level.Error(logger).Log("msg", "Error filtering server metrics", "err", err)
-		os.Exit(1)
-	}
+	logger := promlog.New(promlogConfig)
 
 	level.Info(logger).Log("msg", "Starting haproxy_exporter", "version", version.Info())
 	level.Info(logger).Log("msg", "Build context", "context", version.BuildContext())
 
-	exporter, err := NewExporter(*haProxyScrapeURI, *haProxySSLVerify, *httpProxyFromEnv, selectedServerMetrics, *haProxyServerExcludeStates, *haProxyTimeout, logger)
-	if err != nil {
-		level.Error(logger).Log("msg", "Error creating an exporter", "err", err)
-		os.Exit(1)
+	var collector prometheus.Collector
+
+	if *targetsFile != "" {
+		targets, err := loadTargets(*targetsFile)
+		if err != nil {
+			level.Error(logger).Log("msg", "Failed to load targets file", "err", err)
+			os.Exit(1)
+		}
+
+		level.Info(logger).Log("msg", "Loaded HAProxy targets", "count", len(targets))
+		for _, t := range targets {
+			level.Info(logger).Log("msg", "Target loaded", "name", t.Name, "uri", t.URI)
+		}
+
+		collector = NewMultiExporter(logger, targets)
+	} else {
+		selectedServerMetrics, err := filterServerMetrics(*haProxyServerMetricFields)
+		if err != nil {
+			level.Error(logger).Log("msg", "Error filtering server metrics", "err", err)
+			os.Exit(1)
+		}
+
+		exporter, err := NewExporter(
+			*haProxyScrapeURI,
+			*haProxySSLVerify,
+			*httpProxyFromEnv,
+			selectedServerMetrics,
+			*haProxyServerExcludeStates,
+			*haProxyTimeout,
+			logger,
+		)
+		if err != nil {
+			level.Error(logger).Log("msg", "Error creating an exporter", "err", err)
+			os.Exit(1)
+		}
+
+		collector = exporter
 	}
-	prometheus.MustRegister(exporter)
+
+	prometheus.MustRegister(collector)
 	prometheus.MustRegister(version.NewCollector("haproxy_exporter"))
 
 	if *haProxyPidFile != "" {
@@ -628,6 +947,7 @@ func main() {
              </body>
              </html>`))
 	})
+
 	srv := &http.Server{}
 	if err := web.ListenAndServe(srv, webConfig, logger); err != nil {
 		level.Error(logger).Log("msg", "Error starting HTTP server", "err", err)

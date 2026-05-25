@@ -1,0 +1,5 @@
+targets:
+  - name: haproxy1
+    uri: unix:/tmp/haproxy1.sock
+  - name: haproxy2
+    uri: unix:/tmp/haproxy2.sock
