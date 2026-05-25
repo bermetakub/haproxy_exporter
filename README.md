@@ -31,3 +31,4 @@ targets:
 ### 3. Запустите экспортер
 bash
 ./haproxy_exporter --haproxy.targets=targets.yml --web.listen-address=:9101
+
